@@ -165,6 +165,7 @@ Prisma 6 and Prisma 7 are supported. On Prisma 7, `migrate deploy` and the drift
 | `setup-script` | string | empty | Bash script run in lint and test before `flutter pub get`, relative to `working-directory`, for generated code the repository does not commit |
 | `api-spec-repository` | string | empty | Backend repository (`owner/name`) the app's API client is generated from. Empty skips the `api-spec` job |
 | `api-spec-ref` | string | empty | Backend branch, tag or SHA. Empty uses the pull request's base branch, so a pull request into `dev` builds against the backend's `dev` |
+| `api-spec-path` | string | empty | Path of an OpenAPI document committed in `api-spec-repository`. When set, the job copies that file and skips pnpm and `openapi:spec` |
 | `api-spec-node-version` | string | `24` | Node.js version for the backend's `openapi:spec` script |
 | `api-spec-pnpm-version` | string | empty | pnpm version for the backend. Empty reads the backend's `packageManager` pin |
 
@@ -194,6 +195,21 @@ document to the path given as its first argument, without a database or other ru
       flutter-version: '3.38.10'
       setup-script: scripts/ci_setup.sh
       api-spec-repository: Viero-Tech/example-be
+    secrets:
+      api-spec-ssh-key: ${{ secrets.EXAMPLE_BE_DEPLOY_KEY }}
+```
+
+**API client generated from a committed document.** A backend that commits its OpenAPI document, and
+whose own CI fails when the committed file is stale, needs no build here: set `api-spec-path` to the
+file's path in the backend. The job copies it and skips Node.js, pnpm and `openapi:spec`, so the
+backend's private packages and scripts are never installed.
+
+```yaml
+    with:
+      flutter-version: '3.44.8'
+      setup-script: scripts/ci_setup.sh
+      api-spec-repository: Viero-Tech/example-be
+      api-spec-path: openapi/openapi-driver.json
     secrets:
       api-spec-ssh-key: ${{ secrets.EXAMPLE_BE_DEPLOY_KEY }}
 ```
