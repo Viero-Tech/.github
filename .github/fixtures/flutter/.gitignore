@@ -4,3 +4,4 @@ pubspec.lock
 
 # Written by the setup fixture script in CI.
 setup/lib/generated.dart
+api-spec-path/lib/generated.dart
