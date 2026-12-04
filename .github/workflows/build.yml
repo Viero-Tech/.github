@@ -2,7 +2,8 @@ name: Build and push
 
 # The one build for every service that deploys to AWS staging (plan v4.18, 3.8). Builds once for amd64 and
 # pushes the same digest to Artifact Registry (tags exactly as before, so GCP image automation keeps
-# selecting them) and to ECR. Signs every digest keylessly with Cosign and attests an SPDX SBOM.
+# selecting them) and to ECR. Signs every digest keylessly with Cosign and attests an SPDX SBOM (on ECR stored as
+# the tagged artifact sha256-<digest hex>.spdx.sigstore, not as an OCI referrer; see the attest step).
 #
 # Trust rests on this file: the AWS push role of each repo (viero-staging/ecr-push-<repo>) only trusts this
 # workflow at a v1 tag, and the AWS bump and image-verify only accept signatures whose identity is this
@@ -81,13 +82,17 @@ env:
   AWS_ACCOUNT: '514180701907'
   AWS_REGION: eu-west-1
   ECR_REGISTRY: 514180701907.dkr.ecr.eu-west-1.amazonaws.com
-  # Cosign and Syft are fetched once per version into the Actions cache and checked against these SHA-256
-  # values on every run, cache hit or not. Each value is the release's own checksum, from a checksum file
-  # whose keyless signature was verified when the pin was set. Bump a version and its SHA together.
+  # Cosign, Syft and ORAS are fetched once per version into the Actions cache and checked against these SHA-256
+  # values on every run, cache hit or not. Each value is the release's own checksum, from a checksum file whose
+  # signature was verified when the pin was set (keyless for Cosign and Syft; for ORAS the GPG signature by the
+  # ORAS Project release key, fingerprint C6FC 42F0 DE84 A345 FAAD B742 F444 1811 0791 EF37). Bump a version and
+  # its SHA together.
   COSIGN_VERSION: v3.1.4
   COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
   SYFT_VERSION: v1.54.0
   SYFT_SHA256: 54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860
+  ORAS_VERSION: v1.4.0
+  ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
 
 jobs:
   build:
@@ -246,15 +251,15 @@ jobs:
           done < "$refs"
           echo "file=$refs" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Cosign and Syft
+      - name: Restore Cosign, Syft and ORAS
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/viero-ci/tools
-          key: tools-linux-amd64-cosign-${{ env.COSIGN_SHA256 }}-syft-${{ env.SYFT_SHA256 }}
+          key: tools-linux-amd64-cosign-${{ env.COSIGN_SHA256 }}-syft-${{ env.SYFT_SHA256 }}-oras-${{ env.ORAS_SHA256 }}
 
       # GitHub release downloads return bursts of 504s; the retries ride through short ones and the cache
       # through longer ones. The SHA-256 check runs on every run, so a cached file is never trusted as is.
-      - name: Install Cosign and Syft
+      - name: Install Cosign, Syft and ORAS
         run: |
           set -euo pipefail
           dir="$HOME/.cache/viero-ci/tools"
@@ -268,16 +273,21 @@ jobs:
             "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
           fetch "syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" \
             "https://github.com/anchore/syft/releases/download/$SYFT_VERSION/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
+          fetch "oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/$ORAS_VERSION/oras_${ORAS_VERSION#v}_linux_amd64.tar.gz"
           (
             cd "$dir"
             printf '%s  %s\n' "$COSIGN_SHA256" cosign-linux-amd64 \
-              "$SYFT_SHA256" "syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" | sha256sum --check --strict
+              "$SYFT_SHA256" "syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" \
+              "$ORAS_SHA256" "oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" | sha256sum --check --strict
           )
           install -m 0755 "$dir/cosign-linux-amd64" "$dir/bin/cosign"
           tar -xzf "$dir/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" -C "$dir/bin" syft
+          tar -xzf "$dir/oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" -C "$dir/bin" oras
           echo "$dir/bin" >> "$GITHUB_PATH"
           "$dir/bin/cosign" version
           "$dir/bin/syft" version
+          "$dir/bin/oras" version
 
       # Keyless: the certificate carries this workflow, the caller repo, its ref, the trigger and the run.
       - name: Sign every digest
@@ -307,6 +317,13 @@ jobs:
           set -euo pipefail
           syft scan "$IMAGE" -o "spdx-json=$RUNNER_TEMP/migrate.spdx.json"
 
+      # ECR: the SBOM attestation bundle is written to a file (--no-upload --bundle) and pushed with ORAS as the
+      # tagged artifact <image>:sha256-<digest hex>.spdx.sigstore (artifact and layer media type
+      # application/vnd.dev.sigstore.bundle.v0.3+json, no OCI subject), NOT as an OCI referrer of the image. The
+      # admission webhook downloads, verifies and decodes every Sigstore bundle that refers to an image before it
+      # filters by predicate type, and a 1-6 MB SBOM referrer cost 90-230 MB per admission check (2026-12-04).
+      # The bundle is still keyless and in Rekor; the ops bumps refuse a digest whose bundle does not verify.
+      # Any failure here fails the job (set -e). Artifact Registry keeps the referrer form.
       - name: Attest the SBOMs
         env:
           APP_DIGEST: ${{ steps.app.outputs.digest }}
@@ -317,13 +334,19 @@ jobs:
           ECR_MIGRATE: ${{ steps.names.outputs.ecr-migrate }}
         run: |
           set -euo pipefail
-          for ref in "$AR_APP@$APP_DIGEST" "$ECR_APP@$APP_DIGEST"; do
-            cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/app.spdx.json" "$ref"
-          done
+          bundle_type=application/vnd.dev.sigstore.bundle.v0.3+json
+          attest() { # <ECR image> <digest> <SBOM file> <Artifact Registry image>
+            local name bundle
+            name=$(basename "$3" .json).sigstore.json
+            bundle="$RUNNER_TEMP/$name"
+            cosign attest --yes --type spdxjson --predicate "$3" "$4@$2"
+            cosign attest --yes --type spdxjson --predicate "$3" --no-upload=true --bundle "$bundle" "$1@$2"
+            (cd "$RUNNER_TEMP" && oras push --artifact-type "$bundle_type" \
+              "$1:sha256-${2#sha256:}.spdx.sigstore" "$name:$bundle_type")
+          }
+          attest "$ECR_APP" "$APP_DIGEST" "$RUNNER_TEMP/app.spdx.json" "$AR_APP"
           if [ -n "$MIGRATE_DIGEST" ]; then
-            for ref in "$AR_MIGRATE@$MIGRATE_DIGEST" "$ECR_MIGRATE@$MIGRATE_DIGEST"; do
-              cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/migrate.spdx.json" "$ref"
-            done
+            attest "$ECR_MIGRATE" "$MIGRATE_DIGEST" "$RUNNER_TEMP/migrate.spdx.json" "$AR_MIGRATE"
           fi
 
       - name: Summary
