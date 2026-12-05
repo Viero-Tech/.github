@@ -369,11 +369,11 @@ def sha256_of(path):
 
 
 def test_build_tool_install():
-    """The Cosign and Syft files come from the Actions cache when it hits, so the SHA-256 check is the only
+    """The Cosign, Syft and ORAS files come from the Actions cache when it hits, so the SHA-256 check is the only
     thing that stands between a cached file and the signing step: it must run on a hit, and a failed
     download must never leave a file behind that a later run would treat as cached."""
-    print("build.yml: install Cosign and Syft")
-    script, _ = step_script("build.yml", "build", "Install Cosign and Syft")
+    print("build.yml: install Cosign, Syft and ORAS")
+    script, _ = step_script("build.yml", "build", "Install Cosign, Syft and ORAS")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         tools = tmp / "home" / ".cache" / "viero-ci" / "tools"
@@ -389,27 +389,73 @@ def test_build_tool_install():
         write_fake_tool(staging / "syft", "syft")
         tarball = tools / "syft_1.0.0_linux_amd64.tar.gz"
         subprocess.run(["tar", "-czf", str(tarball), "-C", str(staging), "syft"], check=True)
+        write_fake_tool(staging / "oras", "oras")
+        oras_tarball = tools / "oras_1.4.0_linux_amd64.tar.gz"
+        subprocess.run(["tar", "-czf", str(oras_tarball), "-C", str(staging), "oras"], check=True)
         github_path = tmp / "github_path"
 
-        def run(cosign_sha, syft_sha):
+        def run(cosign_sha, syft_sha, oras_sha):
             github_path.write_text("")
             env = {"HOME": str(tmp / "home"), "PATH": f"{fake_bin}:{os.environ['PATH']}",
                    "GITHUB_PATH": str(github_path), "COSIGN_VERSION": "v3.0.0", "COSIGN_SHA256": cosign_sha,
-                   "SYFT_VERSION": "v1.0.0", "SYFT_SHA256": syft_sha}
+                   "SYFT_VERSION": "v1.0.0", "SYFT_SHA256": syft_sha,
+                   "ORAS_VERSION": "v1.4.0", "ORAS_SHA256": oras_sha}
             return run_script(script, env, str(tmp))
 
-        good_cosign, good_syft = sha256_of(tools / "cosign-linux-amd64"), sha256_of(tarball)
-        code, out, _ = run(good_cosign, good_syft)
+        good = (sha256_of(tools / "cosign-linux-amd64"), sha256_of(tarball), sha256_of(oras_tarball))
+        code, out, _ = run(*good)
         check(code == 0, "a cache hit with matching SHA-256 values installs without downloading")
         check(github_path.read_text().strip() == str(tools / "bin"), "the tools directory is added to the PATH")
-        check("cosign fake" in out and "syft fake" in out, "both installed binaries run")
-        check(run("0" * 64, good_syft)[0] != 0, "a cached Cosign with the wrong SHA-256 is refused")
-        check(run(good_cosign, "0" * 64)[0] != 0, "a cached Syft with the wrong SHA-256 is refused")
+        check("cosign fake" in out and "syft fake" in out and "oras fake" in out, "all three installed binaries run")
+        check(run("0" * 64, good[1], good[2])[0] != 0, "a cached Cosign with the wrong SHA-256 is refused")
+        check(run(good[0], "0" * 64, good[2])[0] != 0, "a cached Syft with the wrong SHA-256 is refused")
+        check(run(good[0], good[1], "0" * 64)[0] != 0, "a cached ORAS with the wrong SHA-256 is refused")
 
         (tools / "cosign-linux-amd64").unlink()
-        code, _, _ = run(good_cosign, good_syft)
+        code, _, _ = run(*good)
         check(code != 0, "a failed download fails the step")
         check(not (tools / "cosign-linux-amd64").exists(), "a failed download leaves no file to cache")
+
+
+def test_build_sbom_attest():
+    """ECR's SBOM bundle is written to a file and pushed as a tagged artifact with no subject; any failure of
+    cosign or ORAS fails the step, so a build never ends green without its SBOM (the ops bumps check it too)."""
+    print("build.yml: attest the SBOMs")
+    script, _ = step_script("build.yml", "build", "Attest the SBOMs")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fake_bin, log = tmp / "fake-bin", tmp / "calls.log"
+        fake_bin.mkdir()
+        for tool in ("cosign", "oras"):
+            (fake_bin / tool).write_text(
+                f'#!/bin/sh\necho "{tool} $* (cwd $(pwd))" >> "{log}"\n[ "${{FAIL:-}}" = "{tool}" ] && exit 1\nexit 0\n')
+            (fake_bin / tool).chmod(0o755)
+        app, mig = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+        def run(migrate, fail=""):
+            log.write_text("")
+            env = {"PATH": f"{fake_bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "FAIL": fail,
+                   "APP_DIGEST": app, "MIGRATE_DIGEST": migrate, "AR_APP": "ar/app", "ECR_APP": "ecr/viero/app",
+                   "AR_MIGRATE": "ar/app-migrate", "ECR_MIGRATE": "ecr/viero/app-migrate"}
+            code, _, _ = run_script(script, env, str(tmp))
+            return code, log.read_text().splitlines()
+
+        bundle_type = "application/vnd.dev.sigstore.bundle.v0.3+json"
+        code, calls = run(mig)
+        check(code == 0, "the attest step passes when cosign and ORAS succeed")
+        check(len(calls) == 6, "two attestations and one push per image (app and migration)")
+        check(any(c.startswith(f"cosign attest --yes --type spdxjson --predicate {tmp}/app.spdx.json ar/app@{app}")
+                  for c in calls), "Artifact Registry keeps the referrer attestation")
+        check(any(c.startswith(f"cosign attest --yes --type spdxjson --predicate {tmp}/app.spdx.json --no-upload=true "
+                               f"--bundle {tmp}/app.spdx.sigstore.json ecr/viero/app@{app}") for c in calls),
+              "ECR's attestation is written to a bundle file, not to the registry")
+        check(any(c == f"oras push --artifact-type {bundle_type} ecr/viero/app:sha256-{'a' * 64}.spdx.sigstore "
+                       f"app.spdx.sigstore.json:{bundle_type} (cwd {tmp})" for c in calls),
+              "the bundle is pushed as <image>:sha256-<hex>.spdx.sigstore with the bundle media type")
+        check(not any("--subject" in c or " attach " in c for c in calls), "nothing is pushed as an OCI referrer")
+        check(run("")[0] == 0 and len(run("")[1]) == 3, "a service without a migration image attests the app only")
+        check(run(mig, fail="oras")[0] != 0, "a failed ORAS push fails the step")
+        check(run(mig, fail="cosign")[0] != 0, "a failed attestation fails the step")
 
 
 def main():
@@ -422,6 +468,7 @@ def main():
     test_flutter_preflight()
     test_shared_scripts_identical()
     test_build_workflow()
+    test_build_sbom_attest()
     if failures:
         print(f"\n{len(failures)} check(s) failed")
         return 1

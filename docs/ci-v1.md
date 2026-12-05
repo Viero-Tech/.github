@@ -242,7 +242,7 @@ A pull request whose head is not the promotion source of its base is closed with
 
 ### build.yml
 
-Builds a service image once for `linux/amd64` and pushes the same digest to Artifact Registry and to ECR, then signs each digest with Cosign (keyless) and attests an SPDX SBOM. A service with a migration stage gets its migration image built and pushed first.
+Builds a service image once for `linux/amd64` and pushes the same digest to Artifact Registry and to ECR, then signs each digest with Cosign (keyless) and attests an SPDX SBOM. On ECR the SBOM attestation bundle is stored as the tagged artifact `<image>:sha256-<digest hex>.spdx.sigstore` (no OCI subject), so admission checks do not read it; verify it with `cosign verify-blob-attestation --bundle <file> --type spdxjson --digest <hex> --digestAlg sha256` and the build identity. A service with a migration stage gets its migration image built and pushed first.
 
 ```yaml
 name: build
