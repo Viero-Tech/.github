@@ -6,6 +6,8 @@ name: selftest-suite
 # fail-<kind> must end red with the matching job among the failed jobs.
 # Reusable workflows cannot be called "expecting failure", so every fixture
 # runs as its own caller job and the final ci-summary reads their results.
+# The security scans read the whole repository, not a fixture, so they run on
+# nestjs-pass and python-pass only and are switched off on the other fixtures.
 
 on:
   workflow_call:
@@ -105,6 +107,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nestjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nestjs/fail-test
       prisma: true
       test: false
@@ -115,6 +119,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nestjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nestjs/fail-lint
       prisma: true
 
@@ -123,6 +129,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nestjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nestjs/fail-type
       prisma: true
 
@@ -131,6 +139,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nestjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nestjs/fail-test
       prisma: true
 
@@ -139,6 +149,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nextjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nextjs/pass
 
   nextjs-fail-lint:
@@ -146,6 +158,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nextjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nextjs/fail-lint
 
   nextjs-fail-type:
@@ -153,6 +167,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nextjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nextjs/fail-type
 
   nextjs-fail-test:
@@ -160,6 +176,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-nextjs.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/nextjs/fail-test
 
   prisma-pass:
@@ -167,6 +185,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-prisma.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/prisma/pass
 
   prisma-fail-lint:
@@ -174,6 +194,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-prisma.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/prisma/fail-lint
 
   prisma-fail-type:
@@ -181,6 +203,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-prisma.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/prisma/fail-type
 
   prisma-fail-test:
@@ -188,6 +212,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-prisma.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/prisma/fail-test
 
   python-pass:
@@ -203,6 +229,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-python.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/python/fail-lint
       mypy: true
 
@@ -211,6 +239,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-python.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/python/fail-type
       mypy: true
 
@@ -219,6 +249,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-python.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/python/fail-test
       mypy: true
 
@@ -227,6 +259,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/pass
       flutter-version: '3.47.7'
 
@@ -235,6 +269,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/fail-lint
       flutter-version: '3.47.7'
 
@@ -243,6 +279,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/fail-type
       flutter-version: '3.47.7'
 
@@ -251,6 +289,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/fail-test
       flutter-version: '3.47.7'
 
@@ -259,6 +299,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/setup
       flutter-version: '3.47.7'
       setup-script: scripts/ci_setup.sh
@@ -269,6 +311,8 @@ jobs:
     if: needs.changes.outputs.docs-only == 'false'
     uses: ./.github/workflows/ci-flutter.yml
     with:
+      secret-scan: 'off'
+      code-scan: 'off'
       working-directory: .github/fixtures/flutter/api-spec-path
       flutter-version: '3.47.7'
       setup-script: scripts/ci_setup.sh

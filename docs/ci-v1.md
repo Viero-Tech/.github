@@ -2,7 +2,7 @@
 
 Audience: engineers wiring a repository to the organization's shared CI.
 
-This repository publishes one reusable workflow per stack. A repository calls one of them from a small `ci.yml` and gets lint, typecheck, build, tests, a dependency audit and one aggregated check, `ci / ci-summary`, that branch protection requires.
+This repository publishes one reusable workflow per stack. A repository calls one of them from a small `ci.yml` and gets lint, typecheck, build, tests, a dependency audit, secret and code scanning, and one aggregated check, `ci / ci-summary`, that branch protection requires.
 
 | Workflow | Stack |
 |---|---|
@@ -12,6 +12,7 @@ This repository publishes one reusable workflow per stack. A repository calls on
 | `ci-python.yml` | Python service, pip and requirements files |
 | `ci-flutter.yml` | Flutter app or package |
 | `pr-policy.yml` | Closes pull requests that skip the promotion path |
+| `security.yml` | Secret scan (gitleaks) and code scan (Semgrep CE); called by every `ci-*.yml`, and directly for a weekly full scan |
 
 The older `reusable-ci-*.yml` files are frozen and kept only for callers that have not moved yet.
 
@@ -70,6 +71,7 @@ In a pnpm workspace, point `working-directory` at the package. Install runs wher
 | `e2e` | opt-in script, services available | opt-in script | | | |
 | `contract` | opt-in script, services available | opt-in script | | | |
 | `audit` | `pnpm audit --audit-level=high` when the PR changes the lockfile | same | same | `pip-audit` when the PR changes a requirements file | |
+| `security` | gitleaks on the pull request's commits, Semgrep on its changed files | same | same | same | same (Semgrep finds no Dart file and is skipped) |
 | `ci-summary` | the required check | same | same | same | same |
 
 With `prisma: true`, `prisma generate` runs after install in every Node job that runs code, so lint, typecheck, build and tests see the generated client.
@@ -81,6 +83,8 @@ With `prisma: true`, `prisma generate` runs after install in every Node job that
 - any job failed or was cancelled;
 - a job was skipped although it is switched on. A skip is accepted only for a job switched off by its input, for every code job on a docs-only change, and for `audit` when the lockfile or requirements did not change.
 
+`security` runs on a docs-only change too. In `report` mode it passes whatever it finds, so it does not change the result of `ci-summary` until a repository or a later release sets `block`.
+
 Its output `failed-jobs` lists the jobs that caused a failure.
 
 ### branch-policy
@@ -88,6 +92,8 @@ Its output `failed-jobs` lists the jobs that caused a failure.
 On a pull request, `branch-policy` fails when the head branch is not the promotion source of the base branch. The default rules are `staging:dev,prod:staging`: `staging` accepts only `dev`, `prod` accepts only `staging`. Other bases have no rule. An organization owner can still merge such a pull request as a hotfix through the ruleset bypass.
 
 ## Inputs
+
+Every `ci-*.yml` also takes `secret-scan` and `code-scan` (`off`, `report` or `block`, default `report`); see [Security scans](#security-scans).
 
 ### ci-nestjs.yml
 
@@ -268,6 +274,7 @@ jobs:
 | `migrate-target` | | Dockerfile stage of the migration image; empty builds none |
 | `ar-migrate-image` | `<image>-migrator` | Artifact Registry name of the migration image (ECR uses `viero/<image>-migrate`) |
 | `dockerfile` | `Dockerfile` | Path of the Dockerfile |
+| `image-scan` | `report` | Grype on the SBOMs: `off`, `report` or `block` |
 
 | Secret | Purpose |
 |---|---|
@@ -276,6 +283,8 @@ jobs:
 Every build also receives `--build-arg GIT_SHA=<short sha>`; a Dockerfile without `ARG GIT_SHA` ignores it.
 
 Outputs: `app-digest`, `migrate-digest`.
+
+**Vulnerability scan.** After Syft writes the SBOMs, Grype reads them (`grype sbom:<file> --only-fixed --fail-on critical`), so no image is pulled a second time. Vulnerabilities without a fix are ignored. In `report` mode the job summary lists the counts and every CRITICAL vulnerability with its fixed version, and the build goes on. In `block` mode a CRITICAL vulnerability with a fix fails the job before the SBOM is attested: the image is already pushed and signed, but the ops bumps refuse a digest without a verified SBOM, so it is not deployed. To accept a vulnerability, list it in the repository's `.grype.yaml` (`ignore:` with `- vulnerability: <id>`), where the exception is reviewed. Grype is pinned by version and SHA-256 like Cosign, Syft and ORAS; its vulnerability database is downloaded on each run.
 
 | Registry | Tags |
 |---|---|
@@ -289,9 +298,85 @@ Rules the workflow enforces:
 - The ECR push role `viero-staging/ecr-push-<repo>` trusts only the repository's deploy branches from `products.yaml` and only this workflow at a `v1` tag. A caller on another branch, or a call to `@main`, fails at the AWS login step.
 - Image signatures name this workflow at its `v1` tag, the calling repository, its branch and the `push` trigger; the AWS staging image checks accept nothing else.
 
+## Security scans
+
+`security.yml` runs gitleaks (secrets) and Semgrep CE (unsafe code) with free tools only. Every `ci-*.yml` calls it as the job `security`, so a repository on the shared CI needs no change to get both scans on each pull request. Its check is `ci / security / scan`; `ci-summary` counts it like any other job.
+
+| Input (on every `ci-*.yml`) | Default | Purpose |
+|---|---|---|
+| `secret-scan` | `report` | gitleaks: `off`, `report` or `block` |
+| `code-scan` | `report` | Semgrep: `off`, `report` or `block` |
+
+- `report` lists findings in the job summary and as warnings on the pull request, and never fails the job, not even when the tool could not run.
+- `block` fails the job on any secret (gitleaks) or on a new finding of severity `ERROR` (Semgrep), and when the scan could not run.
+- `off` skips the scan. With both off the job does not start.
+
+**What a pull request scans.** gitleaks reads the commits between the base branch and the pull request head, so a secret that was added and removed again inside the pull request is still found. Semgrep runs with `--baseline-commit` on the base commit: it scans the JavaScript, TypeScript and Python files the pull request changes and reports only findings the base does not have. When no such file changed, Semgrep is not installed. A documentation-only pull request still gets the secret scan.
+
+**Privacy.** gitleaks always runs with `--redact`; the log and the summary carry rule, file, line, commit and fingerprint, never the value. Semgrep runs without a login, with metrics off, on the open-source engine only; its one network call downloads the rule packs.
+
+**Rule packs.** `p/typescript` (also covers JavaScript), `p/nodejs`, `p/react`, `p/python` and `p/owasp-top-ten`, from the Semgrep registry. The direct caller below can pass another list as `semgrep-config`.
+
+### False positives
+
+| Tool | Where | How |
+|---|---|---|
+| gitleaks | `.gitleaksignore` | One fingerprint per line, copied from the job summary (`<commit>:<file>:<rule>:<line>`) |
+| gitleaks | `.gitleaks.toml` | Allowlist a path or a pattern, see below |
+| gitleaks | the line itself | A trailing `gitleaks:allow` comment |
+| Semgrep | the line itself | `// nosemgrep: <rule id>` (`# nosemgrep: <rule id>` in Python), with the reason |
+| Semgrep | `.semgrepignore` | Paths Semgrep should not read, such as generated code |
+
+A repository's `.gitleaks.toml` must keep the default rules and may only add allowlists. The scan refuses a file without `[extend] useDefault = true` or with `disabledRules`:
+
+```toml
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures hold made-up credentials"
+paths = ['''^test/fixtures/''']
+
+[[allowlists]]
+description = "Placeholder values in the example environment file"
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = ['''=\s*(changeme|example|placeholder)\b''']
+```
+
+A pull request that changes `.gitleaks.toml`, `.gitleaksignore` or `.semgrepignore` gets a warning on that file, so the reviewer sees that the pull request widens what the scans ignore.
+
+### Weekly full scan
+
+Called directly, outside a pull request, `security.yml` scans the whole git history (gitleaks) and the whole tree (Semgrep). The run on the default branch also fills the tool cache that pull requests read.
+
+```yaml
+name: security-weekly
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  security:
+    uses: Viero-Tech/.github/.github/workflows/security.yml@v1
+```
+
+| Input | Default | Purpose |
+|---|---|---|
+| `secret-scan`, `code-scan` | `report` | As above |
+| `scope` | `auto` | `auto` (changes on a pull request, full otherwise), `changes` or `full` |
+| `semgrep-config` | the five packs above | Registry rule packs, space separated |
+| `timeout-minutes` | `10` | Timeout of the scan job |
+
+### Tool versions
+
+gitleaks is a release binary pinned by version and SHA-256 in `security.yml`, cached and checked on every run. Semgrep CE ships on PyPI only: `SEMGREP_LOCK` in `security.yml` pins Semgrep and each of its dependencies to one wheel by SHA-256, and pip installs offline from the cached wheels with `--require-hashes`. To bump Semgrep, run `.github/selftest/make-semgrep-lock.sh <version>`, replace the block with its output, and set `SEMGREP_VERSION` and `SEMGREP_LOCK_DATE`.
+
 ## Releases
 
-1. Every change arrives by pull request. The `selftest` workflow runs actionlint, unit tests for the shell logic, and each shared workflow against the fixtures in `.github/fixtures` (pass, fail-lint, fail-type, fail-test, and a run with jobs switched off). Its check is `ci / ci-summary`.
+1. Every change arrives by pull request. The `selftest` workflow runs actionlint, unit tests for the shell logic, and each shared workflow against the fixtures in `.github/fixtures` (pass, fail-lint, fail-type, fail-test, and a run with jobs switched off; the security scans run on the two `pass` fixtures of ci-nestjs and ci-python and are switched off on the others). Its check is `ci / ci-summary`.
 2. After merge to `main`, canary repositories call `@main`.
 3. When the canaries stay green, tag the merge commit with an immutable `vX.Y.Z` and move `v1` to it:
 

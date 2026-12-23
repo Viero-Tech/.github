@@ -30,6 +30,14 @@ on:
         description: Run pytest. No tests collected is a failure.
         type: boolean
         default: true
+      secret-scan:
+        description: gitleaks on the commits of the pull request. One of off, report (list findings, never fail) or block (fail on any finding).
+        type: string
+        default: 'report'
+      code-scan:
+        description: Semgrep on the files the pull request changes. One of off, report (list findings, never fail) or block (fail on a new finding of severity ERROR).
+        type: string
+        default: 'report'
       branch-rules:
         description: Promotion sources as base:head pairs, comma separated.
         type: string
@@ -294,9 +302,20 @@ jobs:
           DEV_REQUIREMENTS: ${{ needs.preflight.outputs.dev-requirements }}
         run: python -m pip_audit -r "$REQUIREMENTS" -r "$DEV_REQUIREMENTS"
 
+  # Secret and code scanning (security.yml), on documentation changes too: a
+  # secret can sit in a Markdown file.
+  security:
+    if: inputs.secret-scan != 'off' || inputs.code-scan != 'off'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+    with:
+      secret-scan: ${{ inputs.secret-scan }}
+      code-scan: ${{ inputs.code-scan }}
+
   ci-summary:
     if: always()
-    needs: [preflight, branch-policy, lint, typecheck, test, audit]
+    needs: [preflight, branch-policy, lint, typecheck, test, audit, security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -315,6 +334,7 @@ jobs:
             typecheck ${{ needs.typecheck.result }} ${{ needs.preflight.outputs.docs-only == 'false' && inputs.mypy }}
             test ${{ needs.test.result }} ${{ needs.preflight.outputs.docs-only == 'false' && inputs.test }}
             audit ${{ needs.audit.result }} ${{ needs.preflight.outputs.docs-only == 'false' && needs.preflight.outputs.requirements-changed == 'true' }}
+            security ${{ needs.security.result }} ${{ inputs.secret-scan != 'off' || inputs.code-scan != 'off' }}
         run: |
           set -euo pipefail
           failed=""

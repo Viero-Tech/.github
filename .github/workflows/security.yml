@@ -1,0 +1,449 @@
+name: security
+
+# Secret scanning (gitleaks) and static analysis (Semgrep CE) for every repository, with free tools only.
+# Every ci-*.yml calls this workflow as its `security` job, so a repository on the shared CI gets both scans
+# on each pull request without a change of its own. Contract and inputs: docs/ci-v1.md.
+#
+# On a pull request the scans cover only what the pull request adds: gitleaks reads the commits between the
+# base branch and the head, Semgrep reports only findings that the base commit does not have, and Semgrep is
+# not installed at all when no JavaScript, TypeScript or Python file changed. On any other event (a weekly
+# schedule in the caller, or workflow_dispatch) the whole history and the whole tree are scanned.
+#
+# Each scan has a mode. `report` lists findings in the job summary and never fails the job, not even when the
+# tool itself could not run. `block` fails the job on a secret (gitleaks) or on a finding of severity ERROR
+# (Semgrep). `off` skips the scan.
+#
+# Nothing leaves the runner: gitleaks runs with --redact and only rule, file, line, commit and fingerprint are
+# printed; Semgrep runs without a login and with metrics off, and only downloads its rule packs.
+#
+# Direct caller, for the weekly full scan (the schedule runs on the default branch and also keeps the tool
+# cache warm for pull requests):
+#   on:
+#     schedule:
+#       - cron: '17 3 * * 1'
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#   jobs:
+#     security:
+#       uses: Viero-Tech/.github/.github/workflows/security.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      secret-scan:
+        description: gitleaks mode. One of off, report (list findings, never fail) or block (fail on any finding).
+        type: string
+        default: 'report'
+      code-scan:
+        description: Semgrep mode. One of off, report (list findings, never fail) or block (fail on a finding of severity ERROR).
+        type: string
+        default: 'report'
+      scope:
+        description: One of auto (changes on a pull request, full otherwise), changes or full.
+        type: string
+        default: 'auto'
+      semgrep-config:
+        description: Semgrep registry rule packs, space separated.
+        type: string
+        default: 'p/typescript p/nodejs p/react p/python p/owasp-top-ten'
+      timeout-minutes:
+        description: Timeout of the scan job.
+        type: number
+        default: 10
+
+permissions:
+  contents: read
+
+env:
+  # gitleaks is fetched once per version into the Actions cache and checked against this SHA-256 on every run,
+  # cache hit or not. The value is the release's own checksum (gitleaks_<version>_checksums.txt on the release
+  # page). Bump the version and its SHA together.
+  GITLEAKS_VERSION: v8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  # Semgrep CE ships on PyPI only (no release binary). It is installed from the lock below: every package at
+  # an exact version with the SHA-256 of its wheel for CPython 3.12 on linux x86_64, as published by PyPI. pip
+  # runs with --require-hashes on every run, so a cached wheel is never trusted as is. Regenerate the whole
+  # lock to bump Semgrep (docs/ci-v1.md, "Security scans") and change SEMGREP_LOCK_DATE with it: the date is
+  # part of the cache key.
+  SEMGREP_VERSION: '1.190.0'
+  SEMGREP_PYTHON: '3.12'
+  SEMGREP_LOCK_DATE: '2026-12-23'
+  SEMGREP_LOCK: |
+    annotated-types==0.8.0 --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+    anyio==4.16.0 --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+    attrs==26.1.0 --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+    boltons==21.0.0 --hash=sha256:b9bb7b58b2b420bbe11a6025fdef6d3e5edc9f76a42fb467afe7ca212ef9948b
+    bracex==3.4 --hash=sha256:75f1957b8ce1f673f3d39adcf2706436a8e8a380b631fdf3f4485fe25623f86f
+    certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+    cffi==2.1.1 --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf
+    charset-normalizer==3.5.3 --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6
+    click==8.4.2 --hash=sha256:e6f9f66136c816745b9d65817da91d61d957fb16e02e4dcd0552553c5a197b76
+    click-option-group==0.5.10 --hash=sha256:667f9dafdbe15f69c7e877e14c94175ab2e16b6a1ab4b7ffac51513ed624a8dc
+    colorama==0.4.6 --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    cryptography==51.0.1 --hash=sha256:17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54
+    exceptiongroup==1.2.2 --hash=sha256:3111b9d131c238bec2f8f516e123e14ba243563fb135d3fe885990585aa7795b
+    face==26.0.1 --hash=sha256:ab0a83c37c9789dce658a67a9a80eafaa113c9ec37c5a9d950ff5480542a062d
+    glom==25.12.0 --hash=sha256:b9f21e77f71a6576a43864e85066b8cc3f0f778d0d50961563f8981377a6dcb1
+    googleapis-common-protos==1.76.0 --hash=sha256:59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac
+    h11==0.16.0 --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+    httpcore==1.0.9 --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+    httpx==0.29.0 --hash=sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1
+    httpx-sse==0.4.3 --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc
+    idna==3.22 --hash=sha256:31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4
+    jsonschema==4.25.1 --hash=sha256:3fba0169e345c7175110351d456342c364814cfcf3b964ba4587f22915230a63
+    jsonschema-specifications==2025.9.1 --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
+    markdown-it-py==4.4.0 --hash=sha256:54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad
+    mcp==1.29.0 --hash=sha256:f5a075bb611f23d6f4d080c6a1699fa62772eebc562ba9e66b306ddde1c755f7
+    mdurl==0.1.2 --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+    opentelemetry-api==1.45.3 --hash=sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf
+    opentelemetry-exporter-http-transport==0.66b3 --hash=sha256:6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed
+    opentelemetry-exporter-otlp-common==0.66b3 --hash=sha256:3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0
+    opentelemetry-exporter-otlp-proto-common==1.45.3 --hash=sha256:6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3
+    opentelemetry-exporter-otlp-proto-http==1.45.3 --hash=sha256:47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6
+    opentelemetry-instrumentation==0.66b3 --hash=sha256:fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447
+    opentelemetry-instrumentation-logging==0.66b3 --hash=sha256:be774857e9cca1cfa07afbd8310fbf80746b410c4c298e0774d3722cc016b363
+    opentelemetry-instrumentation-requests==0.66b3 --hash=sha256:746e127859cd9ed72289cf195c3ee5400d490f7e9f03062ee52605d09e1b5651
+    opentelemetry-instrumentation-threading==0.66b3 --hash=sha256:09fa1112d55752c3f79d6a1d1c770bdb09ec40c32f400f3c08726609802d8457
+    opentelemetry-proto==1.45.3 --hash=sha256:2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2
+    opentelemetry-sdk==1.45.3 --hash=sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d
+    opentelemetry-semantic-conventions==0.66b3 --hash=sha256:49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005
+    opentelemetry-util-http==0.66b3 --hash=sha256:cc8ac5b422e1f4d999b97818f5c3a7818735a6bc1010c53279cdc2bfd835a62c
+    packaging==26.4 --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+    peewee==3.19.0 --hash=sha256:de220b94766e6008c466e00ce4ba5299b9a832117d9eb36d45d0062f3cfd7417
+    protobuf==7.37.1 --hash=sha256:bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417
+    pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+    pydantic==2.14.4 --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
+    pydantic-core==2.50.5 --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d
+    pydantic-settings==2.16.4 --hash=sha256:4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75
+    pygments==2.21.1 --hash=sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6
+    pyjwt==2.15.1 --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193
+    python-dotenv==1.2.4 --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
+    python-multipart==0.0.37 --hash=sha256:d5b93904aa435d764f9fe8136daf870671aeaba51655be8c1112131bfe8369cd
+    referencing==0.37.0 --hash=sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231
+    requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+    rich==15.0.0 --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
+    rpds-py==2026.9.1 --hash=sha256:addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab
+    ruamel-yaml==0.19.1 --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93
+    semantic-version==2.10.0 --hash=sha256:de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177
+    semgrep==1.190.0 --hash=sha256:6a93bd55b979c9bbb9297bc30d6df287e38ddb77fc4102ea03247075d751cadb
+    sse-starlette==4.0.1 --hash=sha256:6541e721b83e15231fff916d9880249e60a857076ef4366e0006b379584074c5
+    starlette==1.11.2 --hash=sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1
+    structlog==26.1.0 --hash=sha256:e081a26d6c373e6d201eca24eede26d8ffab07f88f477822e679183428d3d91e
+    tomli==2.4.1 --hash=sha256:136443dbd7e1dee43c68ac2694fde36b2849865fa258d39bf822c10e8068eac5
+    typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+    typing-inspection==0.4.5 --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
+    urllib3==2.8.1 --hash=sha256:12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435
+    uvicorn==0.58.0 --hash=sha256:438461e63406d4d7688c70cfe5b83ac9bbb3dae0554e653fe4d154c64665603e
+    wcmatch==8.5.2 --hash=sha256:17d3ad3758f9d0b5b4dedc770b65420d4dac62e680229c287bf24c9db856a478
+    wrapt==2.5.2 --hash=sha256:092472b7b1494deef40dac5e9f6295013a9d51b112b5fbc4350f64dc2574e46a
+
+jobs:
+  # One job for both scans: Actions bills every job rounded up to a whole minute.
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      # Full history: gitleaks needs every commit of the pull request, and Semgrep checks out the base commit
+      # to tell new findings from old ones. On a pull request this is the merge commit, whose first parent is
+      # the base branch tip and whose second parent is the pull request head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the scan
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SECRET_SCAN: ${{ inputs.secret-scan }}
+          CODE_SCAN: ${{ inputs.code-scan }}
+          SCOPE: ${{ inputs.scope }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep-config }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          case "$SECRET_SCAN" in off|report|block) ;; *) fail "secret-scan must be off, report or block, got '$SECRET_SCAN'" ;; esac
+          case "$CODE_SCAN" in off|report|block) ;; *) fail "code-scan must be off, report or block, got '$CODE_SCAN'" ;; esac
+          case "$SCOPE" in
+            auto) if [ "$EVENT_NAME" = pull_request ]; then scope=changes; else scope=full; fi ;;
+            changes|full) scope="$SCOPE" ;;
+            *) fail "scope must be auto, changes or full, got '$SCOPE'" ;;
+          esac
+          read -r -a configs <<< "$SEMGREP_CONFIG"
+          [ "${#configs[@]}" -gt 0 ] || fail "semgrep-config names no rule pack"
+          for config in "${configs[@]}"; do
+            [[ "$config" =~ ^[pr]/[A-Za-z0-9._/-]+$ ]] || fail "semgrep-config entry '$config' is not a registry pack such as p/typescript"
+          done
+
+          code_files='\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$'
+          base=""
+          head=""
+          if [ "$scope" = changes ]; then
+            git rev-parse -q --verify 'HEAD^2' > /dev/null || fail "scope 'changes' needs the pull request merge commit (two parents). Use scope 'full' outside a pull request."
+            base=$(git rev-parse 'HEAD^1')
+            head=$(git rev-parse 'HEAD^2')
+            changed=$(git diff --name-only --diff-filter=ACMR "$base" HEAD)
+            # A pull request can widen its own allowlist; the reviewer should see that it did.
+            while IFS= read -r path; do
+              case "$path" in
+                .gitleaks.toml|.gitleaksignore|.semgrepignore)
+                  echo "::warning file=$path::This pull request changes $path, which decides what the security scans ignore. Review that change with care." ;;
+              esac
+            done <<< "$changed"
+          else
+            changed=$(git ls-files)
+          fi
+          if grep -qE "$code_files" <<< "$changed"; then scan_code=true; else scan_code=false; fi
+
+          {
+            echo "scope=$scope"
+            echo "base=$base"
+            echo "head=$head"
+            echo "scan-code=$scan_code"
+          } >> "$GITHUB_OUTPUT"
+          echo "Scope: $scope, secret-scan: $SECRET_SCAN, code-scan: $CODE_SCAN, code files to scan: $scan_code"
+
+      - name: Restore gitleaks
+        if: inputs.secret-scan != 'off'
+        continue-on-error: ${{ inputs.secret-scan != 'block' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/viero-ci/gitleaks
+          key: tools-linux-amd64-gitleaks-${{ env.GITLEAKS_SHA256 }}
+
+      # GitHub release downloads return bursts of 504s; the retries ride through short ones and the cache
+      # through longer ones. The SHA-256 check runs on every run, so a cached file is never trusted as is.
+      - name: Install gitleaks
+        id: gitleaks-install
+        if: inputs.secret-scan != 'off'
+        continue-on-error: ${{ inputs.secret-scan != 'block' }}
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/viero-ci/gitleaks"
+          archive="gitleaks_${GITLEAKS_VERSION#v}_linux_x64.tar.gz"
+          mkdir -p "$dir/bin"
+          if [ ! -f "$dir/$archive" ]; then
+            curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 --retry-max-time 300 -o "$dir/$archive.part" \
+              "https://github.com/gitleaks/gitleaks/releases/download/$GITLEAKS_VERSION/$archive"
+            mv "$dir/$archive.part" "$dir/$archive"
+          fi
+          (cd "$dir" && printf '%s  %s\n' "$GITLEAKS_SHA256" "$archive" | sha256sum --check --strict)
+          tar -xzf "$dir/$archive" -C "$dir/bin" gitleaks
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          "$dir/bin/gitleaks" version
+
+      # --redact replaces every secret before it is logged or written; the report and the summary carry only
+      # rule, file, line, commit, date and fingerprint. Exit code 3 means findings, anything else but 0 is a
+      # failure of the tool.
+      - name: Scan for secrets
+        id: gitleaks
+        if: inputs.secret-scan != 'off' && steps.gitleaks-install.outcome == 'success'
+        continue-on-error: ${{ inputs.secret-scan != 'block' }}
+        env:
+          SCOPE: ${{ steps.resolve.outputs.scope }}
+          BASE: ${{ steps.resolve.outputs.base }}
+          HEAD: ${{ steps.resolve.outputs.head }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/gitleaks.json"
+          # A repository's own .gitleaks.toml (read by gitleaks from the repository root) may add allowlists
+          # to the default rules. It may not replace them or switch rules off.
+          if [ -f .gitleaks.toml ]; then
+            python3 -I -c '
+          import sys, tomllib
+          with open(".gitleaks.toml", "rb") as handle:
+              config = tomllib.load(handle)
+          extend = config.get("extend", {})
+          if extend.get("useDefault") is not True:
+              sys.exit(".gitleaks.toml must extend the default rules: [extend] useDefault = true")
+          if extend.get("disabledRules"):
+              sys.exit(".gitleaks.toml may not disable rules: allowlist a path or a pattern instead")
+          ' || { echo "::error file=.gitleaks.toml::.gitleaks.toml is not accepted, see the log line above. Allowed: [extend] useDefault = true plus [[allowlists]] by path or regex."; exit 1; }
+          fi
+          args=(git --redact --no-banner --no-color --exit-code 3 --report-format json --report-path "$report")
+          if [ "$SCOPE" = changes ]; then
+            args+=("--log-opts=$BASE..$HEAD")
+          fi
+          code=0
+          gitleaks "${args[@]}" . || code=$?
+          case "$code" in
+            0|3) ;;
+            *) echo "::error::gitleaks could not complete the scan (exit $code)"; exit 1 ;;
+          esac
+          count=$(jq 'length' "$report")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Secret scan (gitleaks, $SCOPE)"
+            if [ "$count" -eq 0 ]; then
+              echo "No secrets found."
+            else
+              echo "$count possible secret(s). Values are redacted."
+              echo
+              echo "| Rule | File | Line | Commit | Date | Fingerprint |"
+              echo "|---|---|---|---|---|---|"
+              jq -r 'def clean: tostring | gsub("[|`\r\n]"; "_");
+                .[:100][] | "| `\(.RuleID | clean)` | `\(.File | clean)` | \(.StartLine) | `\(.Commit[0:8])` | \(.Date[0:10]) | `\(.Fingerprint | clean)` |"' "$report"
+              if [ "$count" -gt 100 ]; then echo; echo "Only the first 100 are listed."; fi
+              echo
+              echo "A real secret: remove it and rotate it, because it stays in the git history. A false positive: add its fingerprint to \`.gitleaksignore\`, or allowlist the path or pattern in \`.gitleaks.toml\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'def clean: tostring | gsub("[%\r\n:,]"; "_");
+            .[:10][] | "::warning file=\(.File | clean),line=\(.StartLine),title=Possible secret (\(.RuleID | clean))::gitleaks rule \(.RuleID | clean) matched in commit \(.Commit[0:8]). The value is redacted."' "$report"
+          echo "gitleaks: $count finding(s)"
+
+      - name: Set up Python for Semgrep
+        id: semgrep-python
+        if: inputs.code-scan != 'off' && steps.resolve.outputs.scan-code == 'true'
+        continue-on-error: ${{ inputs.code-scan != 'block' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.SEMGREP_PYTHON }}
+
+      - name: Restore the Semgrep wheels
+        if: inputs.code-scan != 'off' && steps.resolve.outputs.scan-code == 'true'
+        continue-on-error: ${{ inputs.code-scan != 'block' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/viero-ci/semgrep/wheels
+          key: semgrep-linux-amd64-py${{ env.SEMGREP_PYTHON }}-${{ env.SEMGREP_VERSION }}-${{ env.SEMGREP_LOCK_DATE }}
+
+      # The wheels come from PyPI once and from the cache afterwards. Either way the install is offline, from
+      # the wheel directory only, and pip checks each wheel against the lock (--require-hashes). A download is
+      # staged in a .part directory, so a failed one leaves nothing a later run would treat as cached.
+      - name: Install Semgrep
+        id: semgrep-install
+        if: inputs.code-scan != 'off' && steps.resolve.outputs.scan-code == 'true' && steps.semgrep-python.outcome == 'success'
+        continue-on-error: ${{ inputs.code-scan != 'block' }}
+        run: |
+          set -euo pipefail
+          wheels="$HOME/.cache/viero-ci/semgrep/wheels"
+          lock="$RUNNER_TEMP/semgrep.lock"
+          venv="$RUNNER_TEMP/semgrep-venv"
+          printf '%s\n' "$SEMGREP_LOCK" | sed '/^$/d' > "$lock"
+          grep -qx "semgrep==$SEMGREP_VERSION --hash=sha256:[0-9a-f]\{64\}" "$lock" \
+            || { echo "::error::SEMGREP_LOCK does not pin semgrep==$SEMGREP_VERSION"; exit 1; }
+          expected=$(wc -l < "$lock")
+          have=0
+          if [ -d "$wheels" ]; then have=$(find "$wheels" -maxdepth 1 -name '*.whl' | wc -l); fi
+          if [ "$have" -ne "$expected" ]; then
+            rm -rf "$wheels" "$wheels.part"
+            mkdir -p "$wheels.part"
+            python -m pip download --quiet --disable-pip-version-check --retries 8 --no-deps --only-binary :all: \
+              --require-hashes -r "$lock" -d "$wheels.part"
+            mv "$wheels.part" "$wheels"
+          fi
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-index --find-links "$wheels" \
+            --no-deps --only-binary :all: --require-hashes -r "$lock"
+          "$venv/bin/semgrep" --version
+
+      # No login and no metrics: the only network call fetches the rule packs from the Semgrep registry. With
+      # --baseline-commit Semgrep scans the files that differ from the base commit and reports only findings
+      # the base commit does not have.
+      - name: Scan the code
+        id: semgrep
+        if: inputs.code-scan != 'off' && steps.resolve.outputs.scan-code == 'true' && steps.semgrep-install.outcome == 'success'
+        continue-on-error: ${{ inputs.code-scan != 'block' }}
+        env:
+          SCOPE: ${{ steps.resolve.outputs.scope }}
+          BASE: ${{ steps.resolve.outputs.base }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep-config }}
+          SEMGREP_SEND_METRICS: 'off'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/semgrep.json"
+          args=(scan --metrics=off --disable-version-check --oss-only --quiet --json --output "$report")
+          read -r -a configs <<< "$SEMGREP_CONFIG"
+          for config in "${configs[@]}"; do
+            args+=(--config "$config")
+          done
+          # The same extensions as code_files in the Resolve step: rule packs also carry rules for YAML,
+          # Dockerfiles and Terraform, which are not what this scan is for.
+          for extension in ts tsx mts cts js jsx mjs cjs py; do
+            args+=(--include "*.$extension")
+          done
+          if [ "$SCOPE" = changes ]; then
+            args+=(--baseline-commit "$BASE")
+          fi
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" "${args[@]}" .
+          total=$(jq '.results | length' "$report")
+          high=$(jq '[.results[] | select(.extra.severity | IN("ERROR", "HIGH", "CRITICAL"))] | length' "$report")
+          {
+            echo "total=$total"
+            echo "high=$high"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Code scan (Semgrep CE, $SCOPE)"
+            echo "Rule packs: \`$SEMGREP_CONFIG\`. Files scanned: $(jq '.paths.scanned | length' "$report")."
+            echo
+            if [ "$total" -eq 0 ]; then
+              echo "No findings."
+            else
+              echo "$total finding(s), $high of severity ERROR."
+              echo
+              echo "| Severity | Rule | File | Line | Message |"
+              echo "|---|---|---|---|---|"
+              jq -r 'def clean: tostring | gsub("[|`\r\n]"; " ");
+                def rank: if IN("CRITICAL", "HIGH", "ERROR") then 0 elif IN("MEDIUM", "WARNING") then 1 else 2 end;
+                [.results[] | {severity: .extra.severity, rule: .check_id, path: .path, line: .start.line, message: (.extra.message | clean | .[0:200])}]
+                | sort_by([(.severity | rank), .path, .line]) | .[:50][]
+                | "| \(.severity) | `\(.rule | clean)` | `\(.path | clean)` | \(.line) | \(.message) |"' "$report"
+              if [ "$total" -gt 50 ]; then echo; echo "Only the first 50 are listed, highest severity first."; fi
+              echo
+              echo "A false positive: add \`// nosemgrep: <rule id>\` (\`# nosemgrep: <rule id>\` in Python) on the line, with the reason, or list the path in \`.semgrepignore\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'def clean: tostring | gsub("[%\r\n:,]"; "_");
+            [.results[] | select(.extra.severity | IN("ERROR", "HIGH", "CRITICAL"))] | .[:10][]
+            | "::warning file=\(.path | clean),line=\(.start.line),title=Semgrep \(.extra.severity)::\(.check_id | clean)"' "$report"
+          echo "Semgrep: $total finding(s), $high of severity ERROR"
+
+      # The only step that turns findings into a failure. In report mode a scan that could not run is a
+      # warning; in block mode its own step has already failed the job.
+      - name: Enforce
+        if: always() && steps.resolve.outcome == 'success'
+        env:
+          SECRET_SCAN: ${{ inputs.secret-scan }}
+          CODE_SCAN: ${{ inputs.code-scan }}
+          SCAN_CODE: ${{ steps.resolve.outputs.scan-code }}
+          SECRETS_OUTCOME: ${{ steps.gitleaks.outcome }}
+          SECRETS_COUNT: ${{ steps.gitleaks.outputs.count }}
+          CODE_OUTCOME: ${{ steps.semgrep.outcome }}
+          CODE_HIGH: ${{ steps.semgrep.outputs.high }}
+        run: |
+          set -euo pipefail
+          bad=0
+          if [ "$SECRET_SCAN" != off ]; then
+            if [ "$SECRETS_OUTCOME" != success ]; then
+              echo "::warning::The secret scan did not complete (step outcome '${SECRETS_OUTCOME:-none}'); see the earlier steps."
+              if [ "$SECRET_SCAN" = block ]; then bad=1; fi
+            elif [ "${SECRETS_COUNT:-0}" -gt 0 ]; then
+              if [ "$SECRET_SCAN" = block ]; then
+                echo "::error::gitleaks found $SECRETS_COUNT possible secret(s). See the job summary."
+                bad=1
+              else
+                echo "::warning::gitleaks found $SECRETS_COUNT possible secret(s) (report only). See the job summary."
+              fi
+            fi
+          fi
+          if [ "$CODE_SCAN" != off ] && [ "$SCAN_CODE" = true ]; then
+            if [ "$CODE_OUTCOME" != success ]; then
+              echo "::warning::The code scan did not complete (step outcome '${CODE_OUTCOME:-none}'); see the earlier steps."
+              if [ "$CODE_SCAN" = block ]; then bad=1; fi
+            elif [ "${CODE_HIGH:-0}" -gt 0 ]; then
+              if [ "$CODE_SCAN" = block ]; then
+                echo "::error::Semgrep found $CODE_HIGH finding(s) of severity ERROR. See the job summary."
+                bad=1
+              else
+                echo "::warning::Semgrep found $CODE_HIGH finding(s) of severity ERROR (report only). See the job summary."
+              fi
+            fi
+          fi
+          if [ "$CODE_SCAN" != off ] && [ "$SCAN_CODE" != true ]; then
+            echo "No JavaScript, TypeScript or Python file to scan: Semgrep was skipped."
+          fi
+          exit "$bad"
