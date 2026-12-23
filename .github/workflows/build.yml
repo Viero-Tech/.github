@@ -33,6 +33,10 @@ name: Build and push
 #         npm-token: ${{ secrets.GITHUB_TOKEN }}
 #
 # Every build receives `--build-arg GIT_SHA=<short sha>` (a Dockerfile without `ARG GIT_SHA` ignores it).
+#
+# Grype scans the SBOMs for vulnerabilities before they are attested (input image-scan). In `block` mode a
+# CRITICAL vulnerability that has a fix fails the job before the attestation, and the ops bumps refuse a
+# digest without a verified SBOM, so that image is not deployed.
 
 on:
   workflow_call:
@@ -58,6 +62,12 @@ on:
       dockerfile:
         type: string
         default: Dockerfile
+      image-scan:
+        # Grype on the SBOMs. One of off, report (list vulnerabilities, never fail) or block (fail on a
+        # CRITICAL vulnerability that has a fix, before the SBOM is attested). A repository accepts a
+        # vulnerability in its own .grype.yaml, where the exception is reviewed.
+        type: string
+        default: report
     secrets:
       npm-token:
         # Passed to both builds as the BuildKit secret NODE_AUTH_TOKEN (a mounted file, never a layer or an
@@ -82,17 +92,20 @@ env:
   AWS_ACCOUNT: '514180701907'
   AWS_REGION: eu-west-1
   ECR_REGISTRY: 514180701907.dkr.ecr.eu-west-1.amazonaws.com
-  # Cosign, Syft and ORAS are fetched once per version into the Actions cache and checked against these SHA-256
-  # values on every run, cache hit or not. Each value is the release's own checksum, from a checksum file whose
-  # signature was verified when the pin was set (keyless for Cosign and Syft; for ORAS the GPG signature by the
-  # ORAS Project release key, fingerprint C6FC 42F0 DE84 A345 FAAD B742 F444 1811 0791 EF37). Bump a version and
-  # its SHA together.
+  # Cosign, Syft, ORAS and Grype are fetched once per version into the Actions cache and checked against these
+  # SHA-256 values on every run, cache hit or not. Each value is the release's own checksum, from a checksum file
+  # whose signature was verified when the pin was set (keyless for Cosign and Syft; for ORAS the GPG signature by
+  # the ORAS Project release key, fingerprint C6FC 42F0 DE84 A345 FAAD B742 F444 1811 0791 EF37). Bump a version
+  # and its SHA together. The Grype value is the one in grype_<version>_checksums.txt and the digest GitHub
+  # records for the release asset; Grype signs nothing in this job and its result only gates the attestation.
   COSIGN_VERSION: v3.1.4
   COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
   SYFT_VERSION: v1.54.0
   SYFT_SHA256: 54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860
   ORAS_VERSION: v1.4.0
   ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+  GRYPE_VERSION: v0.124.0
+  GRYPE_SHA256: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
 
 jobs:
   build:
@@ -107,6 +120,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
           IMAGE: ${{ inputs.image }}
+          IMAGE_SCAN: ${{ inputs.image-scan }}
         run: |
           set -euo pipefail
           [ "$EVENT_NAME" = push ] || { echo "::error::build.yml runs on push only (got $EVENT_NAME); a rebuild is a new commit"; exit 1; }
@@ -115,6 +129,10 @@ jobs:
             *) echo "::error::build.yml builds branches only (got $GIT_REF)"; exit 1 ;;
           esac
           [[ "$IMAGE" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || { echo "::error::image '$IMAGE' is not a lowercase DNS label"; exit 1; }
+          case "$IMAGE_SCAN" in
+            off|report|block) ;;
+            *) echo "::error::image-scan must be off, report or block (got '$IMAGE_SCAN')"; exit 1 ;;
+          esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -251,15 +269,15 @@ jobs:
           done < "$refs"
           echo "file=$refs" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Cosign, Syft and ORAS
+      - name: Restore Cosign, Syft, ORAS and Grype
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/viero-ci/tools
-          key: tools-linux-amd64-cosign-${{ env.COSIGN_SHA256 }}-syft-${{ env.SYFT_SHA256 }}-oras-${{ env.ORAS_SHA256 }}
+          key: tools-linux-amd64-cosign-${{ env.COSIGN_SHA256 }}-syft-${{ env.SYFT_SHA256 }}-oras-${{ env.ORAS_SHA256 }}-grype-${{ env.GRYPE_SHA256 }}
 
       # GitHub release downloads return bursts of 504s; the retries ride through short ones and the cache
       # through longer ones. The SHA-256 check runs on every run, so a cached file is never trusted as is.
-      - name: Install Cosign, Syft and ORAS
+      - name: Install Cosign, Syft, ORAS and Grype
         run: |
           set -euo pipefail
           dir="$HOME/.cache/viero-ci/tools"
@@ -275,19 +293,24 @@ jobs:
             "https://github.com/anchore/syft/releases/download/$SYFT_VERSION/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
           fetch "oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" \
             "https://github.com/oras-project/oras/releases/download/$ORAS_VERSION/oras_${ORAS_VERSION#v}_linux_amd64.tar.gz"
+          fetch "grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/$GRYPE_VERSION/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz"
           (
             cd "$dir"
             printf '%s  %s\n' "$COSIGN_SHA256" cosign-linux-amd64 \
               "$SYFT_SHA256" "syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" \
-              "$ORAS_SHA256" "oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" | sha256sum --check --strict
+              "$ORAS_SHA256" "oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" \
+              "$GRYPE_SHA256" "grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz" | sha256sum --check --strict
           )
           install -m 0755 "$dir/cosign-linux-amd64" "$dir/bin/cosign"
           tar -xzf "$dir/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" -C "$dir/bin" syft
           tar -xzf "$dir/oras_${ORAS_VERSION#v}_linux_amd64.tar.gz" -C "$dir/bin" oras
+          tar -xzf "$dir/grype_${GRYPE_VERSION#v}_linux_amd64.tar.gz" -C "$dir/bin" grype
           echo "$dir/bin" >> "$GITHUB_PATH"
           "$dir/bin/cosign" version
           "$dir/bin/syft" version
           "$dir/bin/oras" version
+          "$dir/bin/grype" version
 
       # Keyless: the certificate carries this workflow, the caller repo, its ref, the trigger and the run.
       - name: Sign every digest
@@ -316,6 +339,53 @@ jobs:
         run: |
           set -euo pipefail
           syft scan "$IMAGE" -o "spdx-json=$RUNNER_TEMP/migrate.spdx.json"
+
+      # Grype reads the SBOMs Syft just wrote, so no image is pulled again. --only-fixed drops vulnerabilities
+      # without a fix; --fail-on critical makes Grype exit 2 when a CRITICAL one remains. In report mode that
+      # is a warning and the build goes on (as it does when Grype or its database download fails); in block
+      # mode the job stops here, before the attestation. Grype reads the repository's .grype.yaml, if any.
+      - name: Scan the SBOMs for vulnerabilities
+        if: inputs.image-scan != 'off'
+        continue-on-error: ${{ inputs.image-scan != 'block' }}
+        env:
+          IMAGE_SCAN: ${{ inputs.image-scan }}
+          MIGRATE_DIGEST: ${{ steps.migrate.outputs.digest }}
+          GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          set -euo pipefail
+          blocked=""
+          scan() { # <name> <SBOM file>
+            local code=0 report="$RUNNER_TEMP/$1.grype.json"
+            grype "sbom:$2" --only-fixed --fail-on critical -o table -o "json=$report" || code=$?
+            case "$code" in
+              0) ;;
+              2) blocked="$blocked $1" ;;
+              *) echo "::error::Grype could not scan the $1 SBOM (exit $code)"; exit 1 ;;
+            esac
+            {
+              echo "### Vulnerabilities with a fix: $1 image (Grype)"
+              jq -r '[.matches[].vulnerability.severity] | group_by(.) | map("\(.[0]): \(length)") | if length == 0 then "None." else join(", ") end' "$report"
+              if [ "$code" -eq 2 ]; then
+                echo
+                echo "| Severity | Vulnerability | Package | Installed | Fixed in |"
+                echo "|---|---|---|---|---|"
+                jq -r 'def clean: tostring | gsub("[|`\r\n]"; " ");
+                  [.matches[] | select(.vulnerability.severity == "Critical")] | unique_by([.vulnerability.id, .artifact.name, .artifact.version]) | .[:50][]
+                  | "| Critical | \(.vulnerability.id | clean) | `\(.artifact.name | clean)` | \(.artifact.version | clean) | \(.vulnerability.fix.versions | join(", ") | clean) |"' "$report"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          scan app "$RUNNER_TEMP/app.spdx.json"
+          if [ -n "$MIGRATE_DIGEST" ]; then
+            scan migrate "$RUNNER_TEMP/migrate.spdx.json"
+          fi
+          if [ -n "$blocked" ]; then
+            if [ "$IMAGE_SCAN" = block ]; then
+              echo "::error::CRITICAL vulnerabilities with a fix in:$blocked. The SBOM is not attested, so this image will not deploy. Update the package or the base image, or accept the vulnerability in .grype.yaml."
+              exit 1
+            fi
+            echo "::warning::CRITICAL vulnerabilities with a fix in:$blocked (report only). See the job summary."
+          fi
 
       # ECR: the SBOM attestation bundle is written to a file (--no-upload --bundle) and pushed with ORAS as the
       # tagged artifact <image>:sha256-<digest hex>.spdx.sigstore (artifact and layer media type
