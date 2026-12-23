@@ -38,6 +38,13 @@ jobs:
   # Single aggregator check the org ruleset can require uniformly across
   # all reusable-ci-* workflows. Caller convention: name the calling job
   # `ci`, so this surfaces as `ci / ci-summary` on the PR.
+  # Secret and code scanning (security.yml), report only: findings are listed
+  # and never fail the run. Not part of ci-summary.
+  security:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+
   ci-summary:
     if: always()
     needs: [lint, test]
